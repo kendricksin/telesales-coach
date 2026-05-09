@@ -3,11 +3,9 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 import asyncio
 import queue
-import threading
 import tempfile
 import wave
 import json
-import pyaudio
 import nemo.collections.asr as nemo_asr
 from openai import OpenAI
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -82,48 +80,62 @@ token_usage = {"input": 0, "output": 0, "calls": 0}
 
 
 # ---------------------------------------------------------------------------
-# Audio capture + ASR  (background thread)
+# Audio ingest + ASR
+# Browser sends 16 kHz mono Int16 PCM frames over the websocket. We buffer
+# ~1 s of audio then run a transcription pass in a thread executor.
 # ---------------------------------------------------------------------------
-def audio_loop():
-    FORMAT = pyaudio.paInt16
-    CHANNELS = 1
-    RATE = 16000
-    CHUNK = 1600
-    BUFFER_CHUNKS = int(1.0 * RATE / CHUNK)
+SAMPLE_RATE = 16000
+SAMPLE_WIDTH = 2  # bytes per Int16 sample
+BUFFER_BYTES = SAMPLE_RATE * SAMPLE_WIDTH  # 1 second of audio
+audio_buffer = bytearray()
+transcribing = False
 
-    p = pyaudio.PyAudio()
-    stream = p.open(format=FORMAT, channels=CHANNELS, rate=RATE,
-                    input=True, frames_per_buffer=CHUNK, input_device_index=0)
 
-    buffer = []
-    while True:
-        if call_ended:
-            break
-        data = stream.read(CHUNK, exception_on_overflow=False)
-        buffer.append(data)
-
-        if len(buffer) >= BUFFER_CHUNKS:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                tmp_path = f.name
-            with wave.open(tmp_path, "wb") as wf:
-                wf.setnchannels(CHANNELS)
-                wf.setsampwidth(p.get_sample_size(FORMAT))
-                wf.setframerate(RATE)
-                wf.writeframes(b"".join(buffer))
-            buffer = []
-
-            transcriptions = asr_model.transcribe(audio=[tmp_path])
+def transcribe_pcm_sync(pcm: bytes) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        tmp_path = f.name
+    try:
+        with wave.open(tmp_path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(SAMPLE_WIDTH)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm)
+        transcriptions = asr_model.transcribe(audio=[tmp_path])
+    finally:
+        try:
             os.remove(tmp_path)
+        except OSError:
+            pass
 
-            if transcriptions:
-                result = transcriptions[0]
-                text = result.text if hasattr(result, "text") else result
-                if text:
-                    transcript_queue.put(text)
+    if not transcriptions:
+        return ""
+    result = transcriptions[0]
+    text = result.text if hasattr(result, "text") else result
+    return text or ""
 
-    stream.stop_stream()
-    stream.close()
-    p.terminate()
+
+async def ingest_audio(pcm: bytes):
+    global audio_buffer, transcribing
+    audio_buffer.extend(pcm)
+    if len(audio_buffer) < BUFFER_BYTES or transcribing:
+        return
+    chunk = bytes(audio_buffer[:BUFFER_BYTES])
+    del audio_buffer[:BUFFER_BYTES]
+    transcribing = True
+    loop = asyncio.get_event_loop()
+
+    async def run():
+        global transcribing
+        try:
+            text = await loop.run_in_executor(None, transcribe_pcm_sync, chunk)
+            if text:
+                transcript_queue.put(text)
+        except Exception as e:
+            print(f"[ASR] {e}")
+        finally:
+            transcribing = False
+
+    asyncio.create_task(run())
 
 
 # ---------------------------------------------------------------------------
@@ -476,14 +488,85 @@ function addTranscript(text) {
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
 }
 
+// ── Mic capture ──
+const TARGET_RATE = 16000;
+let audioCtx = null;
+let micStream = null;
+let micNode = null;
+let processorNode = null;
+
+async function startMic() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    statusEl.textContent = 'Mic API unavailable';
+    return;
+  }
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true},
+    });
+  } catch (err) {
+    statusEl.textContent = 'Mic blocked: ' + err.message;
+    dot.classList.remove('live');
+    return;
+  }
+
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const inRate = audioCtx.sampleRate;
+  micNode = audioCtx.createMediaStreamSource(micStream);
+  // ScriptProcessor is deprecated but works without an external worklet file.
+  processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+
+  const ratio = inRate / TARGET_RATE;
+  let carry = new Float32Array(0);
+
+  processorNode.onaudioprocess = (e) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const input = e.inputBuffer.getChannelData(0);
+    // Concatenate carry + input
+    const buf = new Float32Array(carry.length + input.length);
+    buf.set(carry, 0);
+    buf.set(input, carry.length);
+
+    // Resample by simple averaging over each output sample window
+    const outLen = Math.floor(buf.length / ratio);
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const start = Math.floor(i * ratio);
+      const end = Math.floor((i + 1) * ratio);
+      let sum = 0;
+      for (let j = start; j < end; j++) sum += buf[j];
+      const v = sum / Math.max(1, end - start);
+      const s = Math.max(-1, Math.min(1, v));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    // Keep leftover samples for next callback
+    const consumed = Math.floor(outLen * ratio);
+    carry = buf.slice(consumed);
+    ws.send(out.buffer);
+  };
+
+  micNode.connect(processorNode);
+  processorNode.connect(audioCtx.destination);
+}
+
+function stopMic() {
+  try { processorNode?.disconnect(); } catch(_) {}
+  try { micNode?.disconnect(); } catch(_) {}
+  micStream?.getTracks().forEach(t => t.stop());
+  audioCtx?.close();
+  processorNode = micNode = micStream = audioCtx = null;
+}
+
 // ── WebSocket ──
 let ws;
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
 
   ws.onopen = () => {
     dot.classList.add('live');
     statusEl.textContent = 'Listening…';
+    startMic();
   };
 
   ws.onmessage = (e) => {
@@ -514,6 +597,7 @@ function connect() {
   ws.onclose = () => {
     dot.classList.remove('live');
     statusEl.textContent = 'Disconnected';
+    stopMic();
   };
 }
 connect();
@@ -585,7 +669,6 @@ async def startup():
         map_location="cpu",
     )
     asr_model.eval()
-    threading.Thread(target=audio_loop, daemon=True).start()
     asyncio.create_task(coaching_loop())
     print("--- Ready. Open http://localhost:8000 ---")
 
@@ -615,14 +698,21 @@ async def ws_endpoint(websocket: WebSocket):
     }, ensure_ascii=False))
     try:
         while True:
-            try:
-                data = await asyncio.wait_for(websocket.receive_text(), timeout=30)
-                msg = json.loads(data)
+            event = await websocket.receive()
+            if event.get("type") == "websocket.disconnect":
+                break
+            if "bytes" in event and event["bytes"] is not None:
+                await ingest_audio(event["bytes"])
+            elif "text" in event and event["text"] is not None:
+                try:
+                    msg = json.loads(event["text"])
+                except json.JSONDecodeError:
+                    continue
                 if msg.get("type") == "skip":
                     await advance_stage()
-            except asyncio.TimeoutError:
-                pass
     except (WebSocketDisconnect, Exception):
+        pass
+    finally:
         if websocket in clients:
             clients.remove(websocket)
 

@@ -9,7 +9,6 @@ dependencies = [
     "fastapi>=0.136.1",
     "numpy>=2.4.4",
     "openai>=2.36.0",
-    "pyaudio>=0.2.14",
     "typhoon-asr>=0.1.1",
     "uvicorn[standard]>=0.46.0",
 ]
